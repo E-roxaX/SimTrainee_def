@@ -1,0 +1,468 @@
+import os
+import zipfile
+import math
+import xml.etree.ElementTree as ET
+import numpy as np
+import matplotlib.pyplot as plt
+from rocketpy import Environment, SolidMotor, Rocket, Flight
+
+# ==============================================================================
+# 0. LOCALIZADOR AUTOMÁTICO DE ARQUIVOS NAS PASTAS
+# ==============================================================================
+def encontrar_arquivo(padrao_nome, extensao=None):
+    """Procura o primeiro arquivo cujo nome contém `padrao_nome`
+    (e, se informada, que termina com `extensao`)."""
+    pasta_raiz = os.path.abspath(os.path.join(os.getcwd(), "..", ".."))
+    pastas_busca = [
+        pasta_raiz,
+        os.path.join(os.path.expanduser("~"), "Downloads"),
+    ]
+
+    for base in pastas_busca:
+        for raiz, dirs, arquivos in os.walk(base):
+            # pula ambientes virtuais e pastas pesadas (acelera a busca)
+            dirs[:] = [
+                d for d in dirs
+                if d.lower() not in ("venv", ".venv", "site-packages", "node_modules", ".git")
+            ]
+            for arq in arquivos:
+                nome = arq.lower()
+                if padrao_nome.lower() not in nome:
+                    continue
+                if extensao and not nome.endswith(extensao.lower()):
+                    continue
+                caminho = os.path.join(raiz, arq)
+                print(f"Encontrado: {caminho}")
+                return caminho
+
+    raise FileNotFoundError(
+        f"Arquivo contendo '{padrao_nome}' (ext: {extensao}) não encontrado em {pastas_busca}"
+    )
+
+
+caminho_csv_arrasto = encontrar_arquivo("CDprimeTest", ".csv")
+caminho_ork = encontrar_arquivo("primemaximiliam", ".ork")
+caminho_nc = encontrar_arquivo("era5_2026", ".nc")
+
+# ==============================================================================
+# 1. LEITURA DO CSV DO RASAERO II (VÍRGULA DECIMAL) COM CURVAS SEPARADAS
+#    - power-off: motor DESLIGADO (inclui arrasto de base, sem jato do motor)
+#    - power-on : motor LIGADO    (sem arrasto de base, pois o jato preenche a base)
+# ==============================================================================
+# Posição das colunas no CSV (já considerando que a vírgula decimal gera 2 colunas por valor)
+COL_MACH = (0, 1)
+COL_ALPHA = 2
+COL_CD_OFF = (5, 6)
+COL_CD_ON = (7, 8)
+
+
+def _valor(partes, cols):
+    return float(f"{partes[cols[0]]}.{partes[cols[1]]}")
+
+
+def carregar_arrasto_rasaero(caminho_csv):
+    """Retorna duas listas [[mach, cd], ...] ordenadas por Mach, sem Mach repetido:
+    (cd_power_off, cd_power_on), usando apenas alpha = 0."""
+    off_dict, on_dict = {}, {}
+    with open(caminho_csv, "r", encoding="utf-8") as f:
+        next(f)  # Pula o cabeçalho
+        for linha in f:
+            partes = linha.strip().split(",")
+            if len(partes) < 9:
+                continue
+            if partes[COL_ALPHA] == "0":
+                mach = _valor(partes, COL_MACH)
+                off_dict[mach] = _valor(partes, COL_CD_OFF)
+                on_dict[mach] = _valor(partes, COL_CD_ON)
+
+    cd_off = sorted([m, cd] for m, cd in off_dict.items())
+    cd_on = sorted([m, cd] for m, cd in on_dict.items())
+    return cd_off, cd_on
+
+
+def cd_em(curva, mach):
+    """Interpola linearmente o Cd de uma curva [[mach, cd], ...] em um Mach."""
+    arr = np.array(curva)
+    return float(np.interp(mach, arr[:, 0], arr[:, 1]))
+
+
+def plotar_curvas_arrasto(cd_off, cd_on, caminho_png="curvas_arrasto.png"):
+    off = np.array(cd_off)
+    on = np.array(cd_on)
+    plt.figure(figsize=(8, 5))
+    plt.plot(off[:, 0], off[:, 1], label="Motor desligado (power-off)", color="tab:blue")
+    plt.plot(on[:, 0], on[:, 1], label="Motor ligado (power-on)", color="tab:red")
+    plt.xlabel("Número de Mach")
+    plt.ylabel("Cd")
+    plt.title("Curvas de arrasto do RASAero II (alpha = 0°)")
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(caminho_png, dpi=150)
+    print(f"Gráfico das curvas de arrasto salvo em: {caminho_png}")
+
+
+cd_power_off, cd_power_on = carregar_arrasto_rasaero(caminho_csv_arrasto)
+
+if len(cd_power_off) == 0 or len(cd_power_on) == 0:
+    raise ValueError("Nenhum ponto com alpha = 0 encontrado no CSV do RASAero.")
+
+print(f"Curvas do RASAero carregadas: {len(cd_power_off)} pontos de Mach")
+print(f"  Power-OFF (motor desligado): Cd(M=0.3) = {cd_em(cd_power_off, 0.3):.4f} | Cd(M=0.8) = {cd_em(cd_power_off, 0.8):.4f}")
+print(f"  Power-ON  (motor ligado)   : Cd(M=0.3) = {cd_em(cd_power_on, 0.3):.4f} | Cd(M=0.8) = {cd_em(cd_power_on, 0.8):.4f}")
+plotar_curvas_arrasto(cd_power_off, cd_power_on)
+
+# ==============================================================================
+# 2. EXTRATOR AUTOMÁTICO DE GEOMETRIA E MASSA DO OPENROCKET (.ORK)
+# ==============================================================================
+def ler_float(elem, padrao=None):
+    """Converte o texto de um elemento do .ork em float.
+    Aceita 'auto 0.04'. Se o elemento não existir ou for só 'auto',
+    usa `padrao` (ou levanta erro se não houver padrão)."""
+    if elem is not None and elem.text is not None and elem.text.strip():
+        try:
+            return float(elem.text.strip().split()[-1])
+        except ValueError:
+            pass
+    if padrao is None:
+        raise ValueError(f"Valor inválido ou ausente no .ork: <{elem.tag if elem is not None else '?'}>")
+    return padrao
+
+
+def densidade(elem, padrao=1000.0):
+    """Densidade (kg/m³) do material de um componente."""
+    mat = elem.find("material")
+    if mat is not None and "density" in mat.attrib:
+        return float(mat.attrib["density"])
+    return padrao
+
+
+def extrair_dados_ork(caminho):
+    with zipfile.ZipFile(caminho, "r") as z:
+        root = ET.fromstring(z.read("rocket.ork"))
+
+    # Coifa (Nosecone)
+    nc = root.find(".//nosecone")
+    nc_len = ler_float(nc.find("length"))
+    nc_rad = ler_float(nc.find("aftradius"))
+    nc_thick = ler_float(nc.find("thickness"), 0.002)
+    nc_dens = densidade(nc)
+    area_sup_ogiva = math.pi * nc_rad * math.sqrt(nc_len**2 + nc_rad**2) * 1.15
+    massa_ogiva = area_sup_ogiva * nc_thick * nc_dens
+    cg_ogiva = 0.65 * nc_len
+
+    # Tubo do corpo (Bodytube)
+    bts = root.findall(".//bodytube")
+    if len(bts) > 1:
+        print(f"AVISO: {len(bts)} tubos de corpo no .ork; usando apenas o primeiro.")
+    bt = bts[0]
+    bt_len = ler_float(bt.find("length"))
+    bt_rad = ler_float(bt.find("radius"))
+    bt_thick = ler_float(bt.find("thickness"), 0.002)
+    bt_dens = densidade(bt)
+    vol_tubo = math.pi * (bt_rad**2 - (bt_rad - bt_thick)**2) * bt_len
+    massa_tubo = vol_tubo * bt_dens
+    cg_tubo = nc_len + (bt_len / 2.0)
+
+    # Transição (Boat-tail) - opcional
+    tr = root.find(".//transition")
+    if tr is not None:
+        tr_len = ler_float(tr.find("length"))
+        tr_r1 = ler_float(tr.find("foreradius"))
+        tr_r2 = ler_float(tr.find("aftradius"))
+        tr_thick = ler_float(tr.find("thickness"), 0.002)
+        tr_dens = densidade(tr)
+        slant = math.sqrt(tr_len**2 + (tr_r1 - tr_r2)**2)
+        massa_tr = math.pi * (tr_r1 + tr_r2) * slant * tr_thick * tr_dens
+        cg_tr = nc_len + bt_len + (tr_len / 2.0)
+        print(f"Transição: comprimento={tr_len:.3f} m | r1={tr_r1:.4f} m | r2={tr_r2:.4f} m")
+    else:
+        tr_len = tr_r1 = tr_r2 = 0.0
+        massa_tr = 0.0
+        cg_tr = nc_len + bt_len
+        print("AVISO: nenhuma transição encontrada no .ork (sem boat-tail).")
+
+    # Paraquedas - opcional
+    pq = root.find(".//parachute")
+    if pq is not None:
+        massa_pq = ler_float(pq.find("overridemass"), 0.0)
+        pos_pq = (
+            nc_len
+            + ler_float(pq.find("axialoffset"), 0.0)
+            + ler_float(pq.find("packedlength"), 0.0) / 2.0
+        )
+        diam_pq = ler_float(pq.find("diameter"))
+        cd_pq = ler_float(pq.find("cd"), 0.8)
+    else:
+        raise ValueError("Nenhum paraquedas encontrado no .ork.")
+
+    # Massas internas (zero, um ou vários componentes de massa)
+    massas_internas = []
+    for mc in root.findall(".//masscomponent"):
+        m = ler_float(mc.find("mass"))
+        off = ler_float(mc.find("axialoffset"), 0.0)
+        comp = ler_float(mc.find("packedlength"), 0.0)
+        massas_internas.append((m, nc_len + off + comp / 2.0))
+    massa_mc = sum(m for m, _ in massas_internas)
+
+    # Aletas (livres ou trapezoidais)
+    fs = root.find(".//freeformfinset")
+    if fs is not None:
+        n_fins = int(fs.find("fincount").text)
+        fin_thick = ler_float(fs.find("thickness"))
+        fin_dens = densidade(fs)
+        offset_bottom = ler_float(fs.find("axialoffset"), 0.0)
+
+        pontos = []
+        for p in fs.findall(".//finpoints/point"):
+            if "x" in p.attrib:
+                pontos.append((float(p.attrib["x"]), float(p.attrib["y"])))
+            else:
+                x, y = p.text.replace(";", ",").split(",")[:2]
+                pontos.append((float(x), float(y)))
+
+        root_chord = pontos[-1][0] - pontos[0][0]
+        tip_chord = pontos[2][0] - pontos[1][0]
+        span = max(p[1] for p in pontos)
+        sweep_length = pontos[1][0] - pontos[0][0]
+    else:
+        fs = root.find(".//trapezoidfinset")
+        if fs is None:
+            raise ValueError("Nenhum conjunto de aletas (freeform/trapezoidal) no .ork.")
+        n_fins = int(fs.find("fincount").text)
+        fin_thick = ler_float(fs.find("thickness"))
+        fin_dens = densidade(fs)
+        offset_bottom = ler_float(fs.find("axialoffset"), 0.0)
+        root_chord = ler_float(fs.find("rootchord"))
+        tip_chord = ler_float(fs.find("tipchord"))
+        span = ler_float(fs.find("height"))
+        sweep_length = ler_float(fs.find("sweeplength"), 0.0)
+
+    area_aleta = ((root_chord + tip_chord) / 2.0) * span
+    massa_aletas = n_fins * area_aleta * fin_thick * fin_dens
+    pos_inicio_aleta = (nc_len + bt_len + offset_bottom) - root_chord
+    cg_aletas = pos_inicio_aleta + (root_chord / 2.0)
+
+    # Massa seca, CG e inércia
+    componentes = [
+        (massa_ogiva, cg_ogiva),
+        (massa_tubo, cg_tubo),
+        (massa_tr, cg_tr),
+        (massa_pq, pos_pq),
+        *massas_internas,
+        (massa_aletas, cg_aletas),
+    ]
+    massa_seca_total = sum(m for m, _ in componentes)
+    cg_seco = sum(m * z for m, z in componentes) / massa_seca_total
+
+    iyy = sum(m * (z - cg_seco)**2 for m, z in componentes) + (1.0 / 12.0) * massa_tubo * (bt_len**2)
+    ixx = massa_tubo * (bt_rad**2) + 0.5 * (massa_pq + massa_mc) * (0.0125**2)
+
+    # Fim do foguete (onde fica o bocal do motor, conforme o boat-tail)
+    posicao_final = nc_len + bt_len + tr_len
+
+    return {
+        "radius": bt_rad,
+        "mass": massa_seca_total,
+        "cg_without_motor": cg_seco,
+        "inertia": (iyy, iyy, ixx),
+        "nose_length": nc_len,
+        "fin_n": n_fins,
+        "fin_root": root_chord,
+        "fin_tip": tip_chord,
+        "fin_span": span,
+        "fin_sweep": sweep_length,
+        "fin_pos": pos_inicio_aleta,
+        "motor_nozzle_pos": posicao_final,
+        "tail_pos": nc_len + bt_len,
+        "tail_len": tr_len,
+        "tail_top_r": tr_r1,
+        "tail_bot_r": tr_r2,
+        "has_tail": tr is not None,
+        "parachute_cds": cd_pq * (math.pi * (diam_pq / 2.0)**2),
+    }
+
+
+dados_ork = extrair_dados_ork(caminho_ork)
+print(f"Foguete extraído -> Massa seca: {dados_ork['mass']:.3f} kg | CG seco: {dados_ork['cg_without_motor']:.3f} m")
+
+# ==============================================================================
+# 3. CARREGAR CURVA DE EMPUXO (CSV EXPORTADO DO OPENROCKET)
+# ==============================================================================
+# Ajuste "empuxo" abaixo caso tenha salvo o CSV do OpenRocket com outro nome
+caminho_empuxo_csv = encontrar_arquivo("impulsomax2v1", ".csv")
+
+pontos_empuxo = []
+with open(caminho_empuxo_csv, "r", encoding="utf-8") as f:
+    for linha in f:
+        if linha.startswith("#") or not linha.strip():
+            continue
+        if ";" in linha:
+            cols = [c.strip().replace(",", ".") for c in linha.strip().split(";")]
+        else:
+            cols = [c.strip() for c in linha.strip().split(",")]
+        if len(cols) < 2:
+            continue
+        try:
+            t, emp = float(cols[0]), float(cols[1])
+        except ValueError:
+            continue
+        if emp > 0:
+            pontos_empuxo.append([t, emp])
+
+# Garante ponto inicial em t=0 sem duplicar o tempo
+fonte_empuxo = list(pontos_empuxo)
+if fonte_empuxo[0][0] > 0.0:
+    fonte_empuxo.insert(0, [0.0, 0.0])
+# Ponto final com empuxo zero
+fonte_empuxo.append([fonte_empuxo[-1][0] + 0.05, 0.0])
+print(f"Curva de empuxo carregada: {len(fonte_empuxo)} pontos (duração: {fonte_empuxo[-1][0]:.2f} s)")
+
+# ==============================================================================
+# 4. AMBIENTE REAL (ERA5 .NC + COORDENADAS DO OPENROCKET)
+# ==============================================================================
+env = Environment(
+    latitude=31.036,
+    longitude=-103.54,
+    elevation=900,
+)
+env.set_date((2026, 6, 18, 14))
+
+dicionario_cds = {
+    "time": "valid_time",
+    "latitude": "latitude",
+    "longitude": "longitude",
+    "level": "pressure_level",
+    "geopotential": "z",
+    "temperature": "t",
+    "u_wind": "u",
+    "v_wind": "v",
+}
+env.set_atmospheric_model(
+    type="Reanalysis",
+    file=caminho_nc,
+    dictionary=dicionario_cds,
+)
+
+# ==============================================================================
+# 5. MOTOR CESARONI 4025L1355-P
+# ==============================================================================
+motor = SolidMotor(
+    thrust_source=fonte_empuxo,
+    dry_mass=1.893,
+    dry_inertia=(0.061, 0.061, 0.0014),
+    nozzle_radius=0.025,
+    throat_radius=0.011,
+    grain_number=4,
+    grain_density=1750,
+    grain_outer_radius=0.032,
+    grain_initial_inner_radius=0.012,
+    grain_initial_height=0.135,
+    grain_separation=0.003,
+    grains_center_of_mass_position=0.310,
+    center_of_dry_mass_position=0.310,
+    nozzle_position=0,
+    coordinate_system_orientation="nozzle_to_combustion_chamber",
+)
+
+# ==============================================================================
+# 6. MONTAGEM AUTOMÁTICA DO FOGUETE E SIMULAÇÃO 6DOF
+# ==============================================================================
+foguete = Rocket(
+    radius=dados_ork["radius"],
+    mass=dados_ork["mass"],
+    inertia=dados_ork["inertia"],
+    # O RocketPy usa power_on_drag enquanto o motor queima e power_off_drag depois do burnout
+    power_off_drag=cd_power_off,   # motor DESLIGADO
+    power_on_drag=cd_power_on,     # motor LIGADO
+    center_of_mass_without_motor=dados_ork["cg_without_motor"],
+    coordinate_system_orientation="nose_to_tail",
+)
+
+foguete.add_motor(motor, position=dados_ork["motor_nozzle_pos"])
+foguete.add_nose(length=dados_ork["nose_length"], kind="ogive", position=0.0)
+foguete.add_trapezoidal_fins(
+    n=dados_ork["fin_n"],
+    root_chord=dados_ork["fin_root"],
+    tip_chord=dados_ork["fin_tip"],
+    span=dados_ork["fin_span"],
+    sweep_length=dados_ork["fin_sweep"],
+    position=dados_ork["fin_pos"],
+)
+if dados_ork["has_tail"]:
+    foguete.add_tail(
+        top_radius=dados_ork["tail_top_r"],
+        bottom_radius=dados_ork["tail_bot_r"],
+        length=dados_ork["tail_len"],
+        position=dados_ork["tail_pos"],
+    )
+foguete.add_parachute(
+    name="Paraquedas Principal",
+    cd_s=dados_ork["parachute_cds"],
+    trigger="apogee",
+    sampling_rate=105,
+    lag=1.0,
+)
+
+voo = Flight(
+    rocket=foguete,
+    environment=env,
+    rail_length=3.0,
+    inclination=85.0,
+    heading=150.0,
+)
+
+print(f"\nApogeu AGL: {voo.apogee - env.elevation:.2f} m")
+print(f"Velocidade Máxima: {voo.max_speed:.2f} m/s (Mach {voo.max_mach_number:.2f})")
+print(f"Margem Estática na saída do trilho: {voo.static_margin(voo.out_of_rail_time):.2f} calibres")
+
+# ==============================================================================
+# 7. DISTINÇÃO MOTOR LIGADO x DESLIGADO NO VOO
+# ==============================================================================
+t_burnout = motor.burn_out_time
+mach_burnout = float(voo.mach_number(t_burnout))
+print(f"\nBurnout em t = {t_burnout:.2f} s (Mach {mach_burnout:.2f})")
+print(f"  Cd no burnout, curva motor LIGADO   : {cd_em(cd_power_on, mach_burnout):.4f}")
+print(f"  Cd no burnout, curva motor DESLIGADO: {cd_em(cd_power_off, mach_burnout):.4f}")
+
+# Cd efetivamente usado ao longo do voo (até o apogeu), separado por fase
+dados_mach = np.array(voo.mach_number.source)  # colunas: [tempo, Mach]
+mascara = dados_mach[:, 0] <= voo.apogee_time
+t_voo = dados_mach[mascara, 0]
+mach_voo = dados_mach[mascara, 1]
+cd_voo = np.array([
+    cd_em(cd_power_on if t <= t_burnout else cd_power_off, m)
+    for t, m in zip(t_voo, mach_voo)
+])
+fase_ligado = t_voo <= t_burnout
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
+
+# (a) Cd em função do Mach, mostrando o trecho percorrido em cada fase
+off_arr, on_arr = np.array(cd_power_off), np.array(cd_power_on)
+ax1.plot(off_arr[:, 0], off_arr[:, 1], color="tab:blue", alpha=0.35, label="Curva motor desligado")
+ax1.plot(on_arr[:, 0], on_arr[:, 1], color="tab:red", alpha=0.35, label="Curva motor ligado")
+ax1.plot(mach_voo[fase_ligado], cd_voo[fase_ligado], "r.", label="Voo: motor ligado")
+ax1.plot(mach_voo[~fase_ligado], cd_voo[~fase_ligado], "b.", label="Voo: motor desligado")
+ax1.set_xlabel("Número de Mach")
+ax1.set_ylabel("Cd")
+ax1.set_title("Cd × Mach (curvas e trecho voado)")
+ax1.grid(True, alpha=0.3)
+ax1.legend()
+
+# (b) Cd em função do tempo, com marca do burnout
+ax2.plot(t_voo[fase_ligado], cd_voo[fase_ligado], "r-", label="Motor ligado")
+ax2.plot(t_voo[~fase_ligado], cd_voo[~fase_ligado], "b-", label="Motor desligado")
+ax2.axvline(t_burnout, color="k", ls="--", label=f"Burnout ({t_burnout:.2f} s)")
+ax2.set_xlabel("Tempo (s)")
+ax2.set_ylabel("Cd")
+ax2.set_title("Cd ao longo do voo até o apogeu")
+ax2.grid(True, alpha=0.3)
+ax2.legend()
+
+plt.tight_layout()
+plt.savefig("cd_durante_voo.png", dpi=150)
+print("Gráfico do Cd durante o voo salvo em: cd_durante_voo.png")
+plt.show()
+
+voo.all_info()
